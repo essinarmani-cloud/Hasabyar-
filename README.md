@@ -47,6 +47,7 @@ jobs:
             </application>
           </manifest>
           EOF
+                - run: sh icon.sh
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
