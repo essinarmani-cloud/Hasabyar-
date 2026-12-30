@@ -14,6 +14,8 @@ public class SmsParser {
 
     static final String NUM = "([0-9][0-9,]*)";
     static final Pattern AMOUNT = Pattern.compile("(واریز|برداشت|خرید|انتقال|کارمزد)[^0-9+\\-]{0,20}([+\\-]?)\\s*" + NUM + "([+\\-]?)");
+    // خطی که فقط مبلغ علامت‌دار دارد، مثل «کارت1,000,000+»
+    static final Pattern SIGNED = Pattern.compile("(?m)^[^0-9\\n+\\-]{0,20}([+\\-]?)" + NUM + "([+\\-]?)[ \\t\\r]*(?:ریال)?[ \\t\\r]*$");
     static final Pattern BALANCE = Pattern.compile("(?:مانده|موجودی)[^0-9\n]*" + NUM);
 
     static String clean(String s) {
@@ -31,12 +33,25 @@ public class SmsParser {
 
     static long num(String s) { return Long.parseLong(s.replace(",", "")); }
 
+    private static Tx signed(String s) {
+        Matcher bal = BALANCE.matcher(s);
+        if (!bal.find()) return null;
+        Matcher m = SIGNED.matcher(s);
+        while (m.find()) {
+            String sign = m.group(1) + m.group(3);
+            if (sign.isEmpty()) continue;
+            boolean deposit = sign.contains("+");
+            return new Tx(deposit, num(m.group(2)), num(bal.group(1)), deposit ? "واریز" : "برداشت");
+        }
+        return null;
+    }
+
     /** برای پیامک غیرتراکنشی یا ناشناخته null برمی‌گرداند. */
     public static Tx parse(String sms) {
         String s = clean(sms);
         if (s.contains("رمز") || s.contains("ناموفق")) return null;
         Matcher m = AMOUNT.matcher(s);
-        if (!m.find()) return null;
+        if (!m.find()) return signed(s);
         String word = m.group(1), sign = m.group(2) + m.group(4);
         boolean deposit = sign.contains("+") || (!sign.contains("-") && word.equals("واریز"));
         // انتقال بدون علامت، جهتش معلوم نیست

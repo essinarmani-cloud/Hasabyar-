@@ -6,6 +6,8 @@ import android.app.KeyguardManager;
 import android.view.WindowManager;
 import android.view.Gravity;
 import android.app.AlertDialog;
+import org.json.JSONObject;
+import java.util.LinkedHashSet;
 import android.text.InputType;
 import android.content.ClipboardManager;
 import android.graphics.drawable.GradientDrawable;
@@ -22,11 +24,13 @@ import java.io.OutputStream;
 import java.util.*;
 
 public class MainActivity extends Activity {
-    private static final String[] REASONS = {"خوراک", "خرید خانه", "حمل‌ونقل", "قبض و شارژ",
-            "درمان", "قسط و بدهی", "خودرو", "کار و کسب", "انتقال به خودم", "سایر"};
-    private static final String UNKNOWN = "ثبت نشده";
+    private static final String[] REASONS = {"نامشخص", "خرید کالا", "فروش و درآمد", "حمل و نقل",
+            "حقوق و دستمزد", "سوخت و خودرو", "هزینه شرکت", "مواد اولیه", "مالیات", "کارمزد بانکی",
+            "شخصی", "انتقال داخلی", "خوراک", "خرید خانه", "قبض و شارژ", "درمان", "قسط و بدهی", "سایر"};
+    private static final String UNKNOWN = "نامشخص";
     private LinearLayout list;
     private Uri saved;
+    private String password;
     private LinearLayout bottom;
     private int page = 0, period = 0, filter = 0;
     private boolean unlocked, asking;
@@ -137,7 +141,7 @@ public class MainActivity extends Activity {
     private List<String[]> rows() {
         List<String[]> rows = new ArrayList<>();
         for (String line : getSharedPreferences("tx", MODE_PRIVATE).getString("all", "").split("\n")) {
-            String[] f = line.split(";");
+            String[] f = line.trim().split(";");  // اندروید گاهی ابتدای خط فاصله می‌گذارد
             if (f.length >= 6) rows.add(f);
         }
         return rows;
@@ -241,6 +245,9 @@ public class MainActivity extends Activity {
             key("💬  واریز و برداشت", 0xFF1D3557, 2);
             key("💳  کارت‌های من", 0xFF4A3B78, 3);
             key("🧾  خرج‌ها به تفکیک بانک", 0xFF8A4B12, 4);
+            card("🔐  پشتیبان‌گیری و بازیابی", 0xFFFFFFFF, 0xFF0D6B66).setOnClickListener(v ->
+                    new AlertDialog.Builder(this).setItems(new String[]{"ساخت فایل پشتیبان", "بازیابی از فایل"},
+                            (d, which) -> askPassword(which == 0)).show());
             button(bottom, "ذخیره PDF", true, v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("application/pdf")
                     .putExtra(Intent.EXTRA_TITLE, "hesabyar.pdf"), 2));
@@ -284,11 +291,12 @@ public class MainActivity extends Activity {
             if (filter == 1 && !deposit || filter == 2 && deposit) continue;
             String text = (deposit ? "▲ واریز  " : "▼ برداشت  ") + money(Long.parseLong(f[2])) + " ریال\n"
                     + f[5] + "  |  " + when(f[0]) + "\nمانده: " + money(Long.parseLong(f[3]))
-                    + (deposit ? "" : "\nبرای: " + reason(f[0]));
+                    + (deposit ? "\nبابت: " : "\nبرای: ") + reason(f[0]);
             TextView v = card(text, deposit ? 0xFFE3F4E8 : 0xFFFBE9E7, deposit ? 0xFF1B5E30 : 0xFF8E2A2A);
-            if (!deposit) v.setOnClickListener(x -> new AlertDialog.Builder(this)
-                    .setTitle("برای چه خرج شد؟")
-                    .setItems(REASONS, (dialog, which) -> {
+            v.setOnClickListener(x -> new AlertDialog.Builder(this)
+                    .setTitle(deposit ? "این پول بابت چیست؟" : "برای چه خرج شد؟")
+                    .setSingleChoiceItems(REASONS, Math.max(0, Arrays.asList(REASONS).indexOf(reason(f[0]))), (dialog, which) -> {
+                        dialog.dismiss();
                         getSharedPreferences("why", MODE_PRIVATE).edit().putString(f[0], REASONS[which]).apply();
                         safeShow();
                     }).show());
@@ -391,6 +399,115 @@ public class MainActivity extends Activity {
                 }).show();
     }
 
+    private void askPassword(boolean making) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(48, 16, 48, 0);
+        EditText first = new EditText(this), again = new EditText(this);
+        int hidden = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        first.setInputType(hidden);
+        again.setInputType(hidden);
+        first.setHint("رمز فایل (حداقل ۶ حرف یا رقم)");
+        again.setHint("تکرار رمز");
+        form.addView(first);
+        if (making) form.addView(again);
+        new AlertDialog.Builder(this).setTitle(making ? "رمز پشتیبان (فراموشش نکنید)" : "رمز فایل پشتیبان")
+                .setView(form).setNegativeButton("انصراف", null)
+                .setPositiveButton("ادامه", (d, w) -> {
+                    password = first.getText().toString();
+                    if (making && (password.length() < 6 || !password.equals(again.getText().toString()))) {
+                        Toast.makeText(this, "رمز کوتاه است یا تکرارش یکی نیست", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    Intent i = new Intent(making ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType(making ? "application/octet-stream" : "*/*");
+                    if (making) i.putExtra(Intent.EXTRA_TITLE, "hesabyar-backup.hsb");
+                    startActivityForResult(i, making ? 4 : 5);
+                }).show();
+    }
+
+    private javax.crypto.Cipher cipher(int mode, byte[] salt, byte[] iv) throws Exception {
+        byte[] key = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(new javax.crypto.spec.PBEKeySpec(password.toCharArray(), salt, 120000, 256))
+                .getEncoded();
+        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(mode, new javax.crypto.spec.SecretKeySpec(key, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+        return c;
+    }
+
+    private void backupFile(boolean making, Uri uri) {
+        if (password == null) {
+            Toast.makeText(this, "دوباره تلاش کنید", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            if (making) {
+                JSONObject all = new JSONObject();
+                all.put("tx", getSharedPreferences("tx", MODE_PRIVATE).getString("all", ""));
+                all.put("cards", getSharedPreferences("cards", MODE_PRIVATE).getString("all", ""));
+                all.put("why", new JSONObject(getSharedPreferences("why", MODE_PRIVATE).getAll()));
+                byte[] salt = new byte[16], iv = new byte[12];
+                java.security.SecureRandom random = new java.security.SecureRandom();
+                random.nextBytes(salt);
+                random.nextBytes(iv);
+                byte[] secret = cipher(javax.crypto.Cipher.ENCRYPT_MODE, salt, iv)
+                        .doFinal(all.toString().getBytes("UTF-8"));
+                try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    out.write(salt);
+                    out.write(iv);
+                    out.write(secret);
+                }
+                Toast.makeText(this, "پشتیبان ساخته شد", Toast.LENGTH_LONG).show();
+            } else {
+                java.io.ByteArrayOutputStream file = new java.io.ByteArrayOutputStream();
+                try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                    byte[] part = new byte[8192];
+                    for (int n; (n = in.read(part)) > 0; ) {
+                        file.write(part, 0, n);
+                        if (file.size() > 20_000_000) throw new IllegalStateException("too big");
+                    }
+                }
+                byte[] b = file.toByteArray();
+                byte[] plain = cipher(javax.crypto.Cipher.DECRYPT_MODE,
+                        Arrays.copyOfRange(b, 0, 16), Arrays.copyOfRange(b, 16, 28))
+                        .doFinal(Arrays.copyOfRange(b, 28, b.length));
+                JSONObject all = new JSONObject(new String(plain, "UTF-8"));
+                // ادغام: چیزی که الان روی گوشی است پاک نمی‌شود
+                merge("tx", all.getString("tx"));
+                merge("cards", all.getString("cards"));
+                JSONObject why = all.getJSONObject("why");
+                SharedPreferences.Editor edit = getSharedPreferences("why", MODE_PRIVATE).edit();
+                for (java.util.Iterator<String> k = why.keys(); k.hasNext(); ) {
+                    String id = k.next();
+                    edit.putString(id, why.getString(id));
+                }
+                edit.apply();
+                Toast.makeText(this, "اطلاعات بازیابی شد", Toast.LENGTH_LONG).show();
+                safeShow();
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, making ? "ساخت پشتیبان ناموفق بود" : "رمز اشتباه است یا فایل خراب است",
+                    Toast.LENGTH_LONG).show();
+        } finally {
+            password = null;
+        }
+    }
+
+    private void merge(String name, String old) {
+        SharedPreferences p = getSharedPreferences(name, MODE_PRIVATE);
+        LinkedHashSet<String> lines = new LinkedHashSet<>();
+        for (String line : (old + "\n" + p.getString("all", "")).split("\n"))
+            if (!line.trim().isEmpty()) lines.add(line.trim());
+        List<String> sorted = new ArrayList<>(lines);
+        if (name.equals("tx")) Collections.sort(sorted);
+        String joined = String.join("\n", sorted);
+        // هر تراکنش باید با خط جدید تمام شود تا بعدی به آن نچسبد
+        if (name.equals("tx") && !joined.isEmpty()) joined += "\n";
+        p.edit().putString("all", joined).apply();
+    }
+
     private String build() {
         Report all = new Report();
         for (String[] f : rows())
@@ -412,7 +529,7 @@ public class MainActivity extends Activity {
         for (String[] f : rows()) {
             boolean deposit = Boolean.parseBoolean(f[1]);
             out.append(when(f[0]) + "  " + f[5] + "\n" + (deposit ? "واریز " : "برداشت ")
-                    + money(Long.parseLong(f[2])) + (deposit ? "" : "  " + reason(f[0])) + "\n");
+                    + money(Long.parseLong(f[2])) + "  " + reason(f[0]) + "\n");
         }
         return out.toString();
     }
@@ -423,6 +540,10 @@ public class MainActivity extends Activity {
             asking = false;
             unlocked = result == RESULT_OK;
             if (!unlocked) finish();
+            return;
+        }
+        if (request == 4 || request == 5) {
+            if (result == RESULT_OK && data != null) backupFile(request == 4, data.getData());
             return;
         }
         if (request != 2 || result != RESULT_OK || data == null) return;
