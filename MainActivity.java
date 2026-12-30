@@ -2,6 +2,9 @@ package ir.hesabyar;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.view.WindowManager;
+import android.view.Gravity;
 import android.app.AlertDialog;
 import android.text.InputType;
 import android.content.ClipboardManager;
@@ -24,19 +27,36 @@ public class MainActivity extends Activity {
     private static final String UNKNOWN = "ثبت نشده";
     private LinearLayout list;
     private Uri saved;
+    private LinearLayout bottom;
+    private int page = 0, period = 0, filter = 0;
+    private boolean unlocked, asking;
+    private long leftAt;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        final Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+        final SharedPreferences errors = getSharedPreferences("error", MODE_PRIVATE);
+        Thread.setDefaultUncaughtExceptionHandler((thread, e) -> {
+            errors.edit().putString("last", android.util.Log.getStackTraceString(e)).commit();
+            if (old != null) old.uncaughtException(thread, e);
+        });
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         list.setPadding(32, 32, 32, 32);
         ScrollView scroll = new ScrollView(this);
-        scroll.setFitsSystemWindows(true);
-        scroll.setBackgroundColor(0xFFF1F5F4);
         scroll.addView(list);
-        setContentView(scroll);
+        bottom = new LinearLayout(this);
+        bottom.setPadding(24, 16, 24, 16);
+        bottom.setBackgroundColor(0xFFFFFFFF);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setFitsSystemWindows(true);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        root.setBackgroundColor(0xFFF1F5F4);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(bottom);
+        setContentView(root);
 
         List<String> permissions = new ArrayList<>();
         permissions.add(Manifest.permission.RECEIVE_SMS);
@@ -50,9 +70,68 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (System.currentTimeMillis() - leftAt > 60000) unlocked = false;
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (unlocked) leftAt = System.currentTimeMillis();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
-        show();
+        KeyguardManager lock = getSystemService(KeyguardManager.class);
+        if (!unlocked && lock.isDeviceSecure()) {
+            list.removeAllViews();
+            bottom.removeAllViews();
+            if (!asking) {
+                asking = true;
+                startActivityForResult(lock.createConfirmDeviceCredentialIntent("حساب‌یار", "قفل گوشی را باز کنید"), 3);
+            }
+            return;
+        }
+        unlocked = true;
+        safeShow();
+        report();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (page == 0) super.onBackPressed();
+        else open(0);
+    }
+
+    private void open(int next) {
+        page = next;
+        safeShow();
+    }
+
+    private void safeShow() {
+        try {
+            show();
+        } catch (Throwable e) {
+            getSharedPreferences("error", MODE_PRIVATE).edit()
+                    .putString("last", android.util.Log.getStackTraceString(e)).commit();
+            report();
+        }
+    }
+
+    /** آخرین خطا را نشان می‌دهد تا بشود آن را فرستاد */
+    private void report() {
+        SharedPreferences errors = getSharedPreferences("error", MODE_PRIVATE);
+        String last = errors.getString("last", null);
+        if (last == null) return;
+        String text = last.substring(0, Math.min(1500, last.length()));
+        new AlertDialog.Builder(this).setTitle("متن خطا").setMessage(text)
+                .setPositiveButton("کپی", (d, w) -> {
+                    getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("error", text));
+                    errors.edit().clear().apply();
+                })
+                .setNegativeButton("بستن", null).show();
     }
 
     private List<String[]> rows() {
@@ -109,54 +188,120 @@ public class MainActivity extends Activity {
         card(content, 0x00000000, 0xFF0D6B66).setTextSize(19);
     }
 
-    private void show() {
-        list.removeAllViews();
-        List<String[]> rows = rows();
+    private void key(String text, int color, final int target) {
+        TextView v = card(text, color, 0xFFFFFFFF);
+        v.setTextSize(21);
+        v.setGravity(Gravity.CENTER);
+        v.setPadding(36, 64, 36, 64);
+        v.setOnClickListener(x -> open(target));
+    }
+
+    private Button button(LinearLayout row, String text, boolean active, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(active ? 0xFFFFFFFF : 0xFF0D6B66);
+        b.setBackgroundColor(active ? 0xFF0D6B66 : 0xFFDDEBE9);
+        b.setOnClickListener(click);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+        p.setMargins(6, 0, 6, 0);
+        row.addView(b, p);
+        return b;
+    }
+
+    private LinearLayout tabs(String[] names, int selected, java.util.function.IntConsumer choose) {
+        LinearLayout row = new LinearLayout(this);
+        for (int i = 0; i < names.length; i++) {
+            int index = i;
+            button(row, names[i], i == selected, x -> { choose.accept(index); safeShow(); });
+        }
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.bottomMargin = 24;
+        list.addView(row, p);
+        return row;
+    }
+
+    private Report totals() {
         Report report = new Report();
-        for (String[] f : rows)
+        for (String[] f : rows())
             report.add(new SmsParser.Tx(Boolean.parseBoolean(f[1]), Long.parseLong(f[2]),
                     Long.parseLong(f[3]), f[4]), Long.parseLong(f[0]));
-        showCards();
-        String[] titles = {"امروز و روزهای قبل", "ماهانه", "سالانه"};
-        for (Report.Period period : Report.Period.values()) {
-            title(titles[period.ordinal()]);
-            List<String> dates = new ArrayList<>(report.by(period).keySet());
-            Collections.reverse(dates);
-            for (String date : dates.subList(0, Math.min(3, dates.size()))) {
-                Report.Total t = report.by(period).get(date);
-                card(date + "\nواریز: " + money(t.in) + "\nبرداشت: " + money(t.out)
-                        + "\nخالص: " + money(t.net()) + "\nکارمزد: " + money(t.fee), 0xFF0D6B66, 0xFFFFFFFF);
-            }
+        return report;
+    }
+
+    private void show() {
+        list.removeAllViews();
+        bottom.removeAllViews();
+        bottom.setVisibility(page == 0 ? View.VISIBLE : View.GONE);
+        // جلوگیری از عکس گرفتن در صفحه کارت‌ها و تراکنش‌ها
+        if (page == 2 || page == 3) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if (page == 0) {
+            title("حساب‌یار");
+            key("📊  گزارش‌ها", 0xFF0D6B66, 1);
+            key("💬  واریز و برداشت", 0xFF1D3557, 2);
+            key("💳  کارت‌های من", 0xFF4A3B78, 3);
+            key("🧾  خرج‌ها به تفکیک بانک", 0xFF8A4B12, 4);
+            button(bottom, "ذخیره PDF", true, v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/pdf")
+                    .putExtra(Intent.EXTRA_TITLE, "hesabyar.pdf"), 2));
+            button(bottom, "ارسال PDF", false, v -> send());
+            return;
         }
-        title("هر حساب برای چه خرج شده");
+        button(new_row(), "بازگشت به صفحه اول", false, v -> open(0));
+        if (page == 1) showReports();
+        else if (page == 2) showTransactions();
+        else if (page == 3) showCards();
+        else showSpending();
+    }
+
+    private LinearLayout new_row() {
+        LinearLayout row = new LinearLayout(this);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.bottomMargin = 24;
+        list.addView(row, p);
+        return row;
+    }
+
+    private void showReports() {
+        tabs(new String[]{"روزانه", "ماهانه", "سالانه"}, period, i -> period = i);
+        Map<String, Report.Total> totals = totals().by(Report.Period.values()[period]);
+        List<String> dates = new ArrayList<>(totals.keySet());
+        Collections.reverse(dates);
+        if (dates.isEmpty()) card("هنوز تراکنشی ثبت نشده", 0xFFFFFFFF, 0xFF132A2C);
+        for (String date : dates) {
+            Report.Total t = totals.get(date);
+            card(date + "\n\nواریز: " + money(t.in) + "\nبرداشت: " + money(t.out)
+                    + "\nخالص: " + money(t.net()) + "\nکارمزد: " + money(t.fee), 0xFFFFFFFF, 0xFF132A2C);
+        }
+    }
+
+    private void showTransactions() {
+        tabs(new String[]{"همه", "واریز", "برداشت"}, filter, i -> filter = i);
+        List<String[]> rows = rows();
+        for (int i = rows.size() - 1; i >= 0; i--) {
+            String[] f = rows.get(i);
+            boolean deposit = Boolean.parseBoolean(f[1]);
+            if (filter == 1 && !deposit || filter == 2 && deposit) continue;
+            String text = (deposit ? "▲ واریز  " : "▼ برداشت  ") + money(Long.parseLong(f[2])) + " ریال\n"
+                    + f[5] + "  |  " + when(f[0]) + "\nمانده: " + money(Long.parseLong(f[3]))
+                    + (deposit ? "" : "\nبرای: " + reason(f[0]));
+            TextView v = card(text, deposit ? 0xFFE3F4E8 : 0xFFFBE9E7, deposit ? 0xFF1B5E30 : 0xFF8E2A2A);
+            if (!deposit) v.setOnClickListener(x -> new AlertDialog.Builder(this)
+                    .setTitle("برای چه خرج شد؟")
+                    .setItems(REASONS, (dialog, which) -> {
+                        getSharedPreferences("why", MODE_PRIVATE).edit().putString(f[0], REASONS[which]).apply();
+                        safeShow();
+                    }).show());
+        }
+    }
+
+    private void showSpending() {
+        title("خرج‌ها");
         spending().forEach((bank, reasons) -> {
             StringBuilder b = new StringBuilder(bank);
             reasons.forEach((why, sum) -> b.append('\n').append(why).append(": ").append(money(sum)));
             card(b.toString(), 0xFFFFFFFF, 0xFF132A2C);
         });
-        title("تراکنش‌ها (برای ثبت دلیل، روی برداشت بزنید)");
-        for (int i = rows.size() - 1; i >= 0; i--) {
-            String[] f = rows.get(i);
-            boolean deposit = Boolean.parseBoolean(f[1]);
-            String text = f[5] + "  |  " + when(f[0]) + "\n" + (deposit ? "واریز: " : "برداشت: ")
-                    + money(Long.parseLong(f[2])) + " ریال" + (deposit ? "" : "\nبرای: " + reason(f[0]));
-            TextView v = card(text, 0xFFFFFFFF, deposit ? 0xFF1B7F3B : 0xFFA83232);
-            if (!deposit) v.setOnClickListener(x -> new AlertDialog.Builder(this)
-                    .setTitle("برای چه خرج شد؟")
-                    .setItems(REASONS, (dialog, which) -> {
-                        getSharedPreferences("why", MODE_PRIVATE).edit().putString(f[0], REASONS[which]).apply();
-                        show();
-                    }).show());
-        }
-        Button save = new Button(this), send = new Button(this);
-        save.setText("ذخیره PDF");
-        send.setText("ارسال PDF");
-        save.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType("application/pdf")
-                .putExtra(Intent.EXTRA_TITLE, "hesabyar.pdf"), 2));
-        send.setOnClickListener(v -> send());
-        list.addView(save, 0);
-        list.addView(send, 1);
     }
 
     private static final String[][] BINS = {
@@ -193,11 +338,10 @@ public class MainActivity extends Activity {
 
     private void saveCards(List<String> cards) {
         getSharedPreferences("cards", MODE_PRIVATE).edit().putString("all", String.join("\n", cards)).apply();
-        show();
+        safeShow();
     }
 
     private void showCards() {
-        title("کارت‌های من");
         int[] colors = {0xFF1D3557, 0xFF7B2D43, 0xFF1F5F4A, 0xFF4A3B78, 0xFF8A4B12};
         List<String> cards = cards();
         for (int i = 0; i < cards.size(); i++) {
@@ -275,6 +419,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
+        if (request == 3) {
+            asking = false;
+            unlocked = result == RESULT_OK;
+            if (!unlocked) finish();
+            return;
+        }
         if (request != 2 || result != RESULT_OK || data == null) return;
         PdfDocument pdf = new PdfDocument();
         try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
